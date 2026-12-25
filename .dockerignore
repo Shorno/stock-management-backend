@@ -1,12 +1,14 @@
-node_modules
-bun.lockb
-dist
+**/node_modules
 .git
-.gitignore
-.env
-.env.*
-.vscode
-.idea
+
+**/dist
 *.log
+.idea
+.vscode
+
 Dockerfile
 
+# Env value files stay out of COPY layers; the values come from Coolify when the container runs
+**/.env
+**/.env.*
+!**/.env.example
