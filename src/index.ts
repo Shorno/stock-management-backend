@@ -3,6 +3,7 @@ import * as Sentry from '@sentry/bun';
 import { Hono } from 'hono'
 import { cors } from "hono/cors"
 import { auth } from "./lib/auth";
+import { requireAuth } from "./lib/auth-middleware";
 import productRoutes from "./modules/products/routes";
 import categoryRoutes from "./modules/category/routes";
 import brandRoutes from "./modules/brand/routes";
@@ -99,6 +100,12 @@ app.on(["POST", "GET", "OPTIONS"], "/auth/*", (ctx) => {
     return auth.handler(ctx.req.raw);
 });
 
+app.route("/password-reset", passwordResetRoutes);
+
+// Every route below needs a signed-in user. Only signing in, resetting a password
+// and the plain "/" above work without one.
+app.use("*", requireAuth());
+
 app.route("/products", productRoutes);
 app.route("/products/:productId/variants", variantRoutes);
 app.route("/variants", variantStandaloneRoutes);
@@ -135,7 +142,6 @@ app.route("/opening-balances", openingBalanceRoutes);
 app.route("/net-asset-ledger", netAssetLedgerRoutes);
 app.route("/sms", smsRoutes);
 app.route("/account", accountRoutes);
-app.route("/password-reset", passwordResetRoutes);
 
 
 const port = Number(process.env.PORT) || 3000;
@@ -143,6 +149,8 @@ const port = Number(process.env.PORT) || 3000;
 // Start automatic daily inventory snapshot scheduler
 import { scheduleSnapshotCron } from "./jobs/inventory-snapshot";
 scheduleSnapshotCron();
+
+export { app };
 
 export default {
     port,
