@@ -17,6 +17,10 @@ import { db } from "../../db/config";
  *   − bills                           bills                            bill_date
  * Anything else (order expenses, purchases, investments, DSR loans, P&L adjustments, damage
  * claims) does not touch the dashboard's cash, so it is not here either.
+ *
+ * Each movement has two dates: the transaction date above, which the user picks and which can be
+ * in the past, and the entry date, the day it was saved (created_at, as a Bangladesh calendar day).
+ * The ledger can run on either one. The current balance is the same both ways.
  */
 
 export const CASH_LEDGER_TYPES = [
@@ -32,9 +36,15 @@ export const CASH_LEDGER_TYPES = [
 
 export type CashLedgerType = (typeof CASH_LEDGER_TYPES)[number];
 
+export const CASH_LEDGER_DATE_BASES = ["transaction", "entry"] as const;
+
+export type CashLedgerDateBasis = (typeof CASH_LEDGER_DATE_BASES)[number];
+
 export interface CashLedgerQuery {
     startDate?: string;
     endDate?: string;
+    /** Which date filters, orders and totals the ledger. Default: the transaction date */
+    dateBy?: CashLedgerDateBasis;
     types?: CashLedgerType[];
     page?: number;
     limit?: number;
@@ -46,7 +56,10 @@ export interface CashLedgerEntry {
     key: string;
     type: CashLedgerType;
     sourceId: number;
+    /** Transaction date */
     date: string;
+    /** The day it was saved (Bangladesh time). Re-settling an order saves its payments again */
+    entryDate: string;
     /** Positive = money in, negative = money out */
     amount: number;
     moneyIn: number;
@@ -90,6 +103,17 @@ export interface CashLedgerResponse {
     };
     /** End-of-day balance for each day in the range that had a movement, oldest first */
     days: CashLedgerDay[];
+    /**
+     * Movements of the chosen types saved during the range but dated before it. They change the
+     * opening balance without a row in `entries`. Always empty by entry date or without a start date.
+     */
+    olderDated: {
+        count: number;
+        /** Signed total: positive = money in, negative = money out */
+        total: number;
+        /** The most recently saved ones, up to OLDER_DATED_LIMIT */
+        entries: CashLedgerEntry[];
+    };
     pagination: { page: number; limit: number; total: number; totalPages: number };
 }
 
@@ -158,56 +182,107 @@ const movements = sql`
     FROM bills bl
     LEFT JOIN bill_types bt ON bt.id = bl.bill_type_id`;
 
-/** Movements with the running balance: oldest first, opening balance first within its day. */
-const ledger = sql`
+/**
+ * Movements with their entry date and `day`, the date the ledger runs on. created_at has no time
+ * zone and is filled by now(), so the cast reads it back in the same session time zone.
+ */
+const datedMovements = (dateBy: CashLedgerDateBasis) => sql`
+    SELECT d.*, ${dateBy === "entry" ? sql`d.entry_date` : sql`d.date`} AS day
+    FROM (
+        SELECT s.*, (s.created_at::timestamptz AT TIME ZONE 'Asia/Dhaka')::date::text AS entry_date
+        FROM (${movements}) s
+    ) d`;
+
+/**
+ * Movements with the running balance, oldest first. By transaction date the opening balance comes
+ * first within its day; by entry date everything is in the order it was saved.
+ */
+const ledgerBy = (dateBy: CashLedgerDateBasis) => {
+    const sequence = dateBy === "entry"
+        ? sql`m.created_at, m.type, m.source_id`
+        : sql`m.day, m.priority, m.created_at, m.type, m.source_id`;
+    return sql`
     SELECT m.*,
            SUM(m.amount) OVER (
-               ORDER BY m.date, m.priority, m.created_at, m.type, m.source_id
+               ORDER BY ${sequence}
                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
            ) AS balance,
-           ROW_NUMBER() OVER (ORDER BY m.date, m.priority, m.created_at, m.type, m.source_id) AS seq
-    FROM (${movements}) m`;
+           ROW_NUMBER() OVER (ORDER BY ${sequence}) AS seq
+    FROM (${datedMovements(dateBy)}) m`;
+};
+
+const OLDER_DATED_LIMIT = 50;
 
 const round2 = (n: unknown) => Math.round(Number(n ?? 0) * 100) / 100;
 
 type Rows = { rows: unknown[] };
 
+const toEntry = (r: Record<string, unknown>): CashLedgerEntry => {
+    const amount = round2(r.amount);
+    return {
+        key: `${r.type}-${r.source_id}`,
+        type: r.type as CashLedgerType,
+        sourceId: Number(r.source_id),
+        date: String(r.date),
+        entryDate: String(r.entry_date),
+        amount,
+        moneyIn: amount > 0 ? amount : 0,
+        moneyOut: amount < 0 ? -amount : 0,
+        balance: round2(r.balance),
+        party: r.party == null ? null : String(r.party),
+        orderNumber: r.order_number == null ? null : String(r.order_number),
+        orderId: r.order_id == null ? null : Number(r.order_id),
+        entityId: r.entity_id == null ? null : Number(r.entity_id),
+        method: r.method == null ? null : String(r.method),
+        note: r.note == null || r.note === "" ? null : String(r.note),
+    };
+};
+
 export async function getCashLedger(query: CashLedgerQuery = {}, database = db): Promise<CashLedgerResponse> {
     const page = Math.max(1, query.page || 1);
     const limit = Math.min(500, Math.max(1, query.limit || 50));
     const order = query.order === "asc" ? sql`ASC` : sql`DESC`;
+    const dateBy = query.dateBy ?? "transaction";
+    const dated = datedMovements(dateBy);
+    const ledger = ledgerBy(dateBy);
     const types = (query.types || []).filter((t) => (CASH_LEDGER_TYPES as readonly string[]).includes(t));
 
     const rangeConditions: SQL[] = [];
-    if (query.startDate) rangeConditions.push(sql`l.date >= ${query.startDate}`);
-    if (query.endDate) rangeConditions.push(sql`l.date <= ${query.endDate}`);
+    if (query.startDate) rangeConditions.push(sql`l.day >= ${query.startDate}`);
+    if (query.endDate) rangeConditions.push(sql`l.day <= ${query.endDate}`);
     const filterConditions = [...rangeConditions];
-    if (types.length > 0) {
-        filterConditions.push(sql`l.type IN (${sql.join(types.map((t) => sql`${t}`), sql`, `)})`);
-    }
+    const typeCondition = sql`l.type IN (${sql.join(types.map((t) => sql`${t}`), sql`, `)})`;
+    if (types.length > 0) filterConditions.push(typeCondition);
+
+    // Saved during the range, dated before it
+    const olderDatedConditions: SQL[] = dateBy === "transaction" && query.startDate
+        ? [sql`l.date < ${query.startDate}`, sql`l.entry_date >= ${query.startDate}`]
+        : [sql`false`];
+    if (query.endDate) olderDatedConditions.push(sql`l.entry_date <= ${query.endDate}`);
+    if (types.length > 0) olderDatedConditions.push(typeCondition);
     const where = (conditions: SQL[]) =>
         conditions.length > 0 ? sql`WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
 
     const execute = (query: SQL) => database.execute(query) as unknown as Promise<Rows>;
 
-    const [balancesResult, byTypeResult, countResult, entriesResult, daysResult] = await Promise.all([
+    const [balancesResult, byTypeResult, countResult, entriesResult, daysResult, olderDatedResult] = await Promise.all([
         execute(sql`
             SELECT
-                COALESCE(SUM(m.amount) FILTER (WHERE ${query.startDate ? sql`m.date < ${query.startDate}` : sql`false`}), 0) AS opening,
-                COALESCE(SUM(m.amount) FILTER (WHERE ${query.endDate ? sql`m.date <= ${query.endDate}` : sql`true`}), 0) AS closing,
+                COALESCE(SUM(m.amount) FILTER (WHERE ${query.startDate ? sql`m.day < ${query.startDate}` : sql`false`}), 0) AS opening,
+                COALESCE(SUM(m.amount) FILTER (WHERE ${query.endDate ? sql`m.day <= ${query.endDate}` : sql`true`}), 0) AS closing,
                 COALESCE(SUM(m.amount), 0) AS current
-            FROM (${movements}) m`),
+            FROM (${dated}) m`),
         execute(sql`
             SELECT l.type,
                    COALESCE(SUM(l.amount) FILTER (WHERE l.amount > 0), 0) AS money_in,
                    COALESCE(-SUM(l.amount) FILTER (WHERE l.amount < 0), 0) AS money_out,
                    COUNT(*)::int AS count
-            FROM (${movements}) l
+            FROM (${dated}) l
             ${where(filterConditions)}
             GROUP BY l.type`),
-        execute(sql`SELECT COUNT(*)::int AS total FROM (${movements}) l ${where(filterConditions)}`),
+        execute(sql`SELECT COUNT(*)::int AS total FROM (${dated}) l ${where(filterConditions)}`),
         execute(sql`
-            SELECT l.type, l.source_id, l.date, l.amount, l.balance, l.party, l.order_number, l.order_id,
+            SELECT l.type, l.source_id, l.date, l.entry_date, l.amount, l.balance, l.party, l.order_number, l.order_id,
                    l.entity_id, l.method, l.note
             FROM (${ledger}) l
             ${where(filterConditions)}
@@ -215,14 +290,23 @@ export async function getCashLedger(query: CashLedgerQuery = {}, database = db):
             LIMIT ${limit} OFFSET ${(page - 1) * limit}`),
         // End-of-day balance (all types) for each day in the range that had a movement of the chosen types
         execute(sql`
-            SELECT l.date,
-                   COALESCE(SUM(l.amount) FILTER (WHERE l.amount > 0 ${types.length > 0 ? sql`AND l.type IN (${sql.join(types.map((t) => sql`${t}`), sql`, `)})` : sql``}), 0) AS money_in,
-                   COALESCE(-SUM(l.amount) FILTER (WHERE l.amount < 0 ${types.length > 0 ? sql`AND l.type IN (${sql.join(types.map((t) => sql`${t}`), sql`, `)})` : sql``}), 0) AS money_out,
+            SELECT l.day AS date,
+                   COALESCE(SUM(l.amount) FILTER (WHERE l.amount > 0 ${types.length > 0 ? sql`AND ${typeCondition}` : sql``}), 0) AS money_in,
+                   COALESCE(-SUM(l.amount) FILTER (WHERE l.amount < 0 ${types.length > 0 ? sql`AND ${typeCondition}` : sql``}), 0) AS money_out,
                    (ARRAY_AGG(l.balance ORDER BY l.seq DESC))[1] AS balance
             FROM (${ledger}) l
             ${where(rangeConditions)}
-            GROUP BY l.date
-            ORDER BY l.date ASC`),
+            GROUP BY l.day
+            ORDER BY l.day ASC`),
+        // The window totals count every match, not only the returned ones
+        execute(sql`
+            SELECT l.type, l.source_id, l.date, l.entry_date, l.amount, l.balance, l.party, l.order_number, l.order_id,
+                   l.entity_id, l.method, l.note,
+                   COUNT(*) OVER ()::int AS match_count, SUM(l.amount) OVER () AS match_total
+            FROM (${ledger}) l
+            ${where(olderDatedConditions)}
+            ORDER BY l.created_at DESC, l.seq DESC
+            LIMIT ${OLDER_DATED_LIMIT}`),
     ]);
 
     const balances = balancesResult.rows[0] as { opening: string; closing: string; current: string } | undefined;
@@ -231,25 +315,8 @@ export async function getCashLedger(query: CashLedgerQuery = {}, database = db):
         .sort((a, b) => CASH_LEDGER_TYPES.indexOf(a.type) - CASH_LEDGER_TYPES.indexOf(b.type));
     const total = Number((countResult.rows[0] as { total: number } | undefined)?.total ?? 0);
 
-    const entries: CashLedgerEntry[] = (entriesResult.rows as Record<string, unknown>[]).map((r) => {
-        const amount = round2(r.amount);
-        return {
-            key: `${r.type}-${r.source_id}`,
-            type: r.type as CashLedgerType,
-            sourceId: Number(r.source_id),
-            date: String(r.date),
-            amount,
-            moneyIn: amount > 0 ? amount : 0,
-            moneyOut: amount < 0 ? -amount : 0,
-            balance: round2(r.balance),
-            party: r.party == null ? null : String(r.party),
-            orderNumber: r.order_number == null ? null : String(r.order_number),
-            orderId: r.order_id == null ? null : Number(r.order_id),
-            entityId: r.entity_id == null ? null : Number(r.entity_id),
-            method: r.method == null ? null : String(r.method),
-            note: r.note == null || r.note === "" ? null : String(r.note),
-        };
-    });
+    const entries = (entriesResult.rows as Record<string, unknown>[]).map(toEntry);
+    const olderDatedRows = olderDatedResult.rows as Record<string, unknown>[];
 
     const days: CashLedgerDay[] = (daysResult.rows as Record<string, unknown>[])
         .map((r) => ({ date: String(r.date), moneyIn: round2(r.money_in), moneyOut: round2(r.money_out), balance: round2(r.balance) }));
@@ -267,6 +334,11 @@ export async function getCashLedger(query: CashLedgerQuery = {}, database = db):
             byType,
         },
         days,
+        olderDated: {
+            count: Number(olderDatedRows[0]?.match_count ?? 0),
+            total: round2(olderDatedRows[0]?.match_total),
+            entries: olderDatedRows.map(toEntry),
+        },
         pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
     };
 }

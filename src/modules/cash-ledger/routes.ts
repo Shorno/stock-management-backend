@@ -3,13 +3,15 @@ import { zValidator } from "@hono/zod-validator";
 import { z } from "zod";
 import { requireRole } from "../../lib/auth-middleware";
 import { logError } from "../../lib/error-handler";
-import { CASH_LEDGER_TYPES, getCashLedger, type CashLedgerType } from "./service";
+import { CASH_LEDGER_DATE_BASES, CASH_LEDGER_TYPES, getCashLedger, type CashLedgerType } from "./service";
 
 const dateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Invalid date format (YYYY-MM-DD)");
 
 export const cashLedgerQuerySchema = z.object({
     startDate: dateString.optional(),
     endDate: dateString.optional(),
+    // Which date filters and orders the ledger; "transaction" when omitted
+    dateBy: z.enum(CASH_LEDGER_DATE_BASES).optional(),
     // Comma-separated list, e.g. "order_payment,due_collection"
     types: z.string().optional().transform((value, ctx) => {
         if (!value) return undefined;

@@ -191,6 +191,74 @@ describe("cash ledger", () => {
         expect(ledger.summary.currentBalance).toBe((await getDashboardStats()).cashBalance);
     });
 
+    describe("a bill saved on 28 Dec but dated 23 Nov", () => {
+        const december = { startDate: "2026-11-29", endDate: "2026-12-28" };
+
+        beforeEach(async () => {
+            // Everything else was saved on its own date
+            for (const [table, column] of [
+                ["opening_balances", "balance_date"], ["order_payments", "payment_date"], ["due_collections", "collection_date"],
+                ["dsr_due_collections", "collection_date"], ["sr_due_collections", "collection_date"],
+                ["supplier_payments", "payment_date"], ["cash_withdrawals", "withdrawal_date"], ["bills", "bill_date"],
+            ]) {
+                await client.exec(`UPDATE ${table} SET created_at = ${column}::date + interval '6 hours' + id * interval '1 minute'`);
+            }
+            await client.exec(`INSERT INTO bills (title, amount, bill_date, bill_type_id, created_at)
+                VALUES ('Late bill', 35, '2026-11-23', 1, '2026-12-28 17:11')`);
+        });
+
+        test("by transaction date it is reported as older-dated, not listed", async () => {
+            const ledger = await getCashLedger(december);
+
+            expect(ledger.entries).toEqual([]);
+            expect(ledger.summary).toMatchObject({ openingBalance: 1500, closingBalance: 1500, currentBalance: 1500 });
+            expect(ledger.olderDated).toMatchObject({ count: 1, total: -35 });
+            expect(ledger.olderDated.entries).toHaveLength(1);
+            expect(ledger.olderDated.entries[0]).toMatchObject({
+                party: "Late bill", date: "2026-11-23", entryDate: "2026-12-28", amount: -35, balance: 1500,
+            });
+        });
+
+        test("by entry date it is listed on the day it was saved", async () => {
+            const ledger = await getCashLedger({ ...december, dateBy: "entry" });
+
+            expect(ledger.entries.map((e) => [e.party, e.date, e.entryDate, e.amount, e.balance]))
+                .toEqual([["Late bill", "2026-11-23", "2026-12-28", -35, 1500]]);
+            expect(ledger.summary).toMatchObject({ openingBalance: 1535, totalOut: 35, closingBalance: 1500, currentBalance: 1500 });
+            expect(ledger.days).toEqual([{ date: "2026-12-28", moneyIn: 0, moneyOut: 35, balance: 1500 }]);
+            expect(ledger.olderDated).toEqual({ count: 0, total: 0, entries: [] });
+        });
+
+        test("by entry date the running balance still adds up to the dashboard's", async () => {
+            const ledger = await getCashLedger({ dateBy: "entry", order: "asc", limit: 500 });
+            let running = 0;
+            for (const entry of ledger.entries) {
+                running = Math.round((running + entry.amount) * 100) / 100;
+                expect(entry.balance).toBe(running);
+            }
+            expect(ledger.entries.at(-1)!.party).toBe("Late bill");
+            expect(running).toBe((await getDashboardStats()).cashBalance);
+        });
+
+        test("older-dated entries follow the type filter and the range", async () => {
+            expect((await getCashLedger({ ...december, types: ["due_collection"] })).olderDated.count).toBe(0);
+            expect((await getCashLedger({ ...december, types: ["bill"] })).olderDated.count).toBe(1);
+            expect((await getCashLedger({ ...december, endDate: "2026-12-27" })).olderDated.count).toBe(0);
+            // Its own date is inside the range, so it is a normal row
+            const november = await getCashLedger({ startDate: "2026-11-20", endDate: "2026-12-28" });
+            expect(november.olderDated.count).toBe(0);
+            expect(november.entries.map((e) => e.party)).toEqual(["Late bill"]);
+            expect((await getCashLedger()).olderDated.count).toBe(0);
+        });
+
+        test("the entry date is the Bangladesh day: 18:00 UTC is already tomorrow", async () => {
+            await client.exec(`UPDATE bills SET created_at = '2026-12-28 17:59' WHERE title = 'Late bill'`);
+            expect((await getCashLedger({ ...december, dateBy: "entry" })).entries[0]!.entryDate).toBe("2026-12-28");
+            await client.exec(`UPDATE bills SET created_at = '2026-12-28 18:00' WHERE title = 'Late bill'`);
+            expect((await getCashLedger({ ...december, dateBy: "entry" })).entries).toEqual([]);
+        });
+    });
+
     test("the route checks the role and the query", async () => {
         const app = (role: string | null) => new Hono<{ Variables: { user: unknown } }>()
             .use("*", async (c, next) => { c.set("user", role ? { id: "u", role } : null); await next(); })
@@ -199,6 +267,8 @@ describe("cash ledger", () => {
         expect((await app(null).request("/cash-ledger")).status).toBe(401);
         expect((await app("dsr").request("/cash-ledger")).status).toBe(403);
         expect((await app("admin").request("/cash-ledger?types=nope")).status).toBe(400);
+        expect((await app("admin").request("/cash-ledger?dateBy=nope")).status).toBe(400);
+        expect((await app("admin").request("/cash-ledger?dateBy=entry")).status).toBe(200);
 
         const response = await app("manager").request("/cash-ledger?startDate=2026-11-02&types=bill,cash_withdrawal&limit=10");
         expect(response.status).toBe(200);
